@@ -1,0 +1,1170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Layerizer Bottleneck Reproducer</title>
+  <meta name="description" content="Standalone reproducer for the O(P * L) Layerizer::LayerizeGroup bottleneck in Blink PaintArtifactCompositor::Update caused by lingering CSS opacity animations on streamed markdown tokens.">
+  <style>
+    :root {
+      --bg-app: #0d0f14;
+      --bg-sidebar: #12151c;
+      --bg-surface: #171b24;
+      --bg-elevated: #1d2230;
+      --bg-code: #0a0c10;
+      --bg-sticky: #131720;
+      --border-subtle: #242a38;
+      --border-strong: #323b4f;
+      --border-focus: #4f8cff;
+      --text-primary: #e6eaf2;
+      --text-secondary: #9aa4b8;
+      --text-muted: #6e788e;
+      --accent-blue: #4f8cff;
+      --accent-blue-dim: rgba(79, 140, 255, 0.14);
+      --danger: #f05252;
+      --danger-bg: rgba(240, 82, 82, 0.12);
+      --danger-border: rgba(240, 82, 82, 0.4);
+      --success: #22c55e;
+      --success-bg: rgba(34, 197, 94, 0.12);
+      --success-border: rgba(34, 197, 94, 0.4);
+      --warning: #f59e0b;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      height: 100%;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.4;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* =========================================================================
+     * CORE BOTTLENECK TRIGGER:
+     * In Jetski Web, streamed markdown words (<span class="stream-token">) and
+     * list items (<li class="stream-li">) use a fade-in opacity animation with
+     * animation-fill-mode: forwards.
+     *
+     * In Blink (third_party/blink/renderer/core/animation/css/css_animations.cc:2305),
+     * UpdateAnimationFlagsForAnimation checks:
+     *   if (!effect.IsCurrent() && !effect.IsInEffect() && !has_triggers)
+     * Because animation-fill-mode: forwards keeps effect.IsInEffect() == true
+     * forever after the 180ms fade finishes, ComputedStyle retains
+     * HasCurrentOpacityAnimation() == true indefinitely, which:
+     *   1. Assigns CompositingReason::kActiveOpacityAnimation to every token <span>.
+     *   2. Creates a self-painting PaintLayer + dedicated EffectPaintPropertyNode
+     *      and PaintOffsetTranslation TransformPaintPropertyNode per <span>.
+     *   3. Prevents DecompositeEffect() and PendingLayer::DecompositeTransforms()
+     *      from collapsing those ~985 <span> layers.
+     *   4. Forces every normal PaintChunk in the root effect group to walk backwards
+     *      across all ~985 PendingLayers in Layerizer::LayerizeGroup(), running the
+     *      slow path of GeometryMapper::MightOverlapForCompositing() hundreds of
+     *      thousands of times per keystroke.
+     * ========================================================================= */
+    @keyframes jetskiTokenStreamFade {
+      0% { opacity: 0.985; }
+      100% { opacity: 1; }
+    }
+
+    body.animations-active .stream-token {
+      display: inline;
+      position: relative;
+      animation: jetskiTokenStreamFade 180ms ease-out forwards;
+    }
+
+    body.animations-active .stream-li {
+      position: relative;
+      animation: jetskiTokenStreamFade 200ms ease-out forwards;
+    }
+
+    /* When animations are stripped by the button, all ~985 <span> and <li>
+     * elements drop kActiveOpacityAnimation and merge into 1 backing layer. */
+    body.animations-stripped .stream-token,
+    body.animations-stripped .stream-li {
+      animation: none !important;
+      transition: none !important;
+    }
+
+    /* Non-animated chunks in EffectPaintPropertyNode::Root() that have their own
+     * 2D translation transform node (no direct compositing reason). PaintController
+     * emits a distinct PaintChunk for each of these, and Layerizer::LayerizeGroup
+     * must scan backwards past all preceding .stream-token PendingLayers to merge
+     * each chunk into the root scrolling background layer. */
+    .normal-chunk {
+      display: inline-block;
+      transform: translate(0px, 0px);
+    }
+
+    /* App Layout */
+    .app-shell {
+      display: grid;
+      grid-template-columns: 292px 1fr;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Left Sidebar */
+    .sidebar {
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 14px 12px;
+      gap: 12px;
+      user-select: none;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 6px;
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+
+    .brand-badge {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--accent-blue-dim);
+      color: var(--accent-blue);
+      border: 1px solid rgba(79, 140, 255, 0.3);
+    }
+
+    .workspace-pill {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 6px 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Diagnostic Telemetry Card in Sidebar */
+    .telemetry-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    body.animations-active .telemetry-card {
+      border-color: var(--danger-border);
+      background: linear-gradient(180deg, rgba(240, 82, 82, 0.07) 0%, var(--bg-surface) 100%);
+    }
+
+    body.animations-stripped .telemetry-card {
+      border-color: var(--success-border);
+      background: linear-gradient(180deg, rgba(34, 197, 94, 0.07) 0%, var(--bg-surface) 100%);
+    }
+
+    .telemetry-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-secondary);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    body.animations-active .status-dot {
+      background: var(--danger);
+      box-shadow: 0 0 8px var(--danger);
+    }
+
+    body.animations-stripped .status-dot {
+      background: var(--success);
+      box-shadow: 0 0 8px var(--success);
+    }
+
+    .metric-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+
+    .metric-box {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 7px 8px;
+    }
+
+    .metric-label {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      letter-spacing: 0.02em;
+    }
+
+    .metric-value {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+
+    body.animations-active .metric-value.highlight {
+      color: var(--danger);
+    }
+
+    body.animations-stripped .metric-value.highlight {
+      color: var(--success);
+    }
+
+    .sparkline-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .sparkline-bars {
+      display: flex;
+      align-items: flex-end;
+      gap: 3px;
+      height: 42px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 6px 6px 4px;
+    }
+
+    .spark-bar {
+      flex: 1;
+      min-height: 2px;
+      border-radius: 2px 2px 0 0;
+      background: var(--border-strong);
+    }
+
+    .spark-bar.slow {
+      background: var(--danger);
+    }
+
+    .spark-bar.warn {
+      background: var(--warning);
+    }
+
+    .spark-bar.fast {
+      background: var(--success);
+    }
+
+    .scale-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-top: 4px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .scale-btn-group {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+    }
+
+    .scale-btn {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 5px 4px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+
+    .scale-btn.active {
+      background: var(--accent-blue-dim);
+      border-color: var(--accent-blue);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .nav-section-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      padding: 0 6px;
+    }
+
+    .thread-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .thread-item {
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .thread-item.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-weight: 500;
+      border: 1px solid var(--border-subtle);
+    }
+
+    /* Main Column */
+    .main-pane {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      min-width: 0;
+      position: relative;
+    }
+
+    /* Top Header Bar */
+    .top-bar {
+      height: 52px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      background: var(--bg-sidebar);
+      flex-shrink: 0;
+      gap: 12px;
+    }
+
+    .top-bar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .conv-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .trace-pill {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      padding: 3px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .top-bar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    /* Primary Toggle Button for Animation Properties */
+    .action-btn {
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      border: 1px solid transparent;
+    }
+
+    .action-btn.strip-mode {
+      background: var(--danger);
+      color: #ffffff;
+      border-color: #ff7b7b;
+      box-shadow: 0 2px 12px rgba(240, 82, 82, 0.35);
+    }
+
+    .action-btn.strip-mode:hover {
+      background: #e03e3e;
+    }
+
+    .action-btn.restore-mode {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .action-btn.restore-mode:hover {
+      border-color: var(--accent-blue);
+    }
+
+    /* Conversation Scroll Container
+     * Total scroll height is kept under ~3,900px so 100% of all ~1,000
+     * .stream-token layers and ~4,000 .normal-chunk spans stay inside Blink's
+     * 4,000px + clientHeight (~4,700px) CullRect window even when scrolled all
+     * the way to the bottom. */
+    .chat-scroller {
+      flex: 1;
+      overflow-y: auto;
+      overscroll-behavior: none;
+      padding: 0 18px 12px;
+      position: relative;
+    }
+
+    .chat-column {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+    }
+
+    /* Turn Header */
+    .sticky-turn-header {
+      background: var(--bg-sticky);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 4px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+    }
+
+    .turn-role {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .role-badge {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg-elevated);
+      color: var(--accent-blue);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .turn-meta {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .turn-body {
+      padding: 2px 4px 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .turn-paragraph {
+      color: var(--text-primary);
+      font-size: 12.5px;
+      line-height: 1.38;
+    }
+
+    .turn-list {
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 12.5px;
+      line-height: 1.38;
+    }
+
+    .tool-call-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .tool-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 4px;
+      padding: 1px 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transform: translate(0px, 0px);
+    }
+
+    .code-card {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: #c9d4e8;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      overflow-x: auto;
+    }
+
+    .code-line {
+      display: block;
+      white-space: pre;
+    }
+
+    .code-token {
+      display: inline-block;
+      transform: translate(0px, 0px);
+      white-space: pre;
+    }
+
+    /* Bottom Composer Area */
+    .composer-dock {
+      flex-shrink: 0;
+      padding: 8px 18px 12px;
+      background: var(--bg-app);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .composer-container {
+      max-width: 1120px;
+      margin: 0 auto;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 8px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      position: relative;
+      z-index: 10;
+    }
+
+    .composer-container:focus-within {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.18);
+    }
+
+    .composer-top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+    }
+
+    .composer-hint {
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .latency-readout {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-code);
+    }
+
+    .latency-readout.slow {
+      color: var(--danger);
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+    }
+
+    .latency-readout.fast {
+      color: var(--success);
+      background: var(--success-bg);
+      border-color: var(--success-border);
+    }
+
+    /* Matches Jetski's Lexical contenteditable div:
+     * overflow-y: auto creates an OverflowClip ClipPaintPropertyNode so the
+     * inner <p dir="auto"> text is painted in its own PaintChunk with no
+     * full-width background DisplayItem. Every character typed changes the
+     * tight text PaintChunk::bounds, tripping NeedsFullUpdateAfterPaintingChunk
+     * (paint_artifact_compositor.cc:562) -> UpdateType::kFull. */
+    .prompt-input {
+      width: 100%;
+      min-height: 44px;
+      max-height: 300px;
+      border-radius: 6px;
+      cursor: text;
+      overflow-y: auto;
+      line-height: 24px;
+      padding: 8px;
+      outline: none;
+      transition: all 100ms;
+      font-size: 14px;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      user-select: text;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 5px;
+      border-top: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .composer-footer-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .send-btn {
+      background: var(--accent-blue);
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    @media (max-width: 840px) {
+      .app-shell {
+        grid-template-columns: 1fr;
+      }
+      .sidebar {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body class="animations-active">
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-row">
+        <div class="brand-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#4f8cff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+          <span>PseudoJetski</span>
+        </div>
+        <span class="brand-badge">Layerizer Repro</span>
+      </div>
+
+      <div class="workspace-pill">
+        <span>/path/to/src</span>
+        <span style="color: var(--accent-blue)">main</span>
+      </div>
+
+      <!-- Live Telemetry Card -->
+      <div class="telemetry-card" id="telemetry-card">
+        <div class="telemetry-header">
+          <span>PAC::Update Telemetry</span>
+          <span class="status-dot" id="status-dot"></span>
+        </div>
+
+        <div class="metric-grid">
+          <div class="metric-box">
+            <div class="metric-label">Animated Layers</div>
+            <div class="metric-value highlight" id="metric-anim-layers">0</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Total cc::Layers</div>
+            <div class="metric-value" id="metric-total-layers">0</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Normal Chunks</div>
+            <div class="metric-value" id="metric-normal-chunks">0</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Last Keystroke</div>
+            <div class="metric-value highlight" id="metric-last-ms">— ms</div>
+          </div>
+        </div>
+
+        <div class="sparkline-wrap">
+          <div class="metric-label" style="display:flex;justify-content:space-between;">
+            <span>Keystroke Frame Duration</span>
+            <span id="sparkline-summary" style="font-family:var(--font-mono);">type below</span>
+          </div>
+          <div class="sparkline-bars" id="sparkline-bars"></div>
+        </div>
+
+        <div class="scale-controls">
+          <div class="metric-label">Layer Count Preset</div>
+          <div class="scale-btn-group">
+            <button type="button" class="scale-btn" data-target-layers="665">665 (Trace)</button>
+            <button type="button" class="scale-btn active" data-target-layers="1000">~1,000</button>
+            <button type="button" class="scale-btn" data-target-layers="1350">~1,350</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="nav-section-title">Recent Conversations</div>
+      <div class="thread-list">
+        <div class="thread-item active">PaintArtifactCompositor::Update 200ms</div>
+        <div class="thread-item">ipcz eventfd wakeups on Linux</div>
+        <div class="thread-item">LineBreaker overflow-wrap fast path</div>
+        <div class="thread-item">Shared V8 snapshot deserialization</div>
+        <div class="thread-item">Android monochrome_public_apk size</div>
+      </div>
+    </aside>
+
+    <!-- Main Conversation & Input Column -->
+    <main class="main-pane">
+      <header class="top-bar">
+        <div class="top-bar-left">
+          <h1 class="conv-title">Renderer 369612 — PaintArtifactCompositor::Update (200ms+ on input)</h1>
+          <span class="trace-pill" id="header-state-pill">kActiveOpacityAnimation: ON (~1,000 layers)</span>
+        </div>
+        <div class="top-bar-actions">
+          <button type="button" id="toggle-animations-btn" class="action-btn strip-mode">
+            <span id="toggle-btn-label">Remove Animation Properties (Fix Layer Merges)</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Scrollable Conversation History -->
+      <div class="chat-scroller" id="chat-scroller">
+        <div class="chat-column" id="chat-column"></div>
+      </div>
+
+      <!-- Bottom Input Composer -->
+      <section class="composer-dock">
+        <div class="composer-container">
+          <div class="composer-top-bar">
+            <div class="composer-hint">
+              <span>Type below to trigger <code>NeedsFullUpdateAfterPaintingChunk</code> &rarr; <code>Layerizer::LayerizeGroup</code></span>
+            </div>
+            <div class="latency-readout slow" id="inline-latency-badge">
+              Keystroke Frame: waiting for input…
+            </div>
+          </div>
+
+          <div
+            id="prompt-input"
+            aria-autocomplete="list"
+            aria-expanded="false"
+            aria-label="Message input"
+            class="prompt-input max-h-[300px] rounded-md cursor-text overflow-y-auto leading-6 p-2 outline-none transition-all duration-100 text-sm pointer-coarse:text-base"
+            contenteditable="true"
+            role="combobox"
+            spellcheck="false"
+            autocorrect="off"
+            autocomplete="off"
+            data-lexical-editor="true"
+            style="user-select: text; white-space: pre-wrap; word-break: break-word;"
+          ><p dir="auto" id="lexical-paragraph"></p></div>
+
+          <div class="composer-footer">
+            <div class="composer-footer-left">
+              <span>Model: <strong>gemini-3-pro</strong></span>
+              <span>&middot;</span>
+              <span>Lexical <code>div[contenteditable="true"] &gt; p[dir="auto"]</code></span>
+            </div>
+            <div>
+              <button type="button" class="send-btn" id="type-burst-btn" title="Simulate 5 rapid keystrokes and measure frame time">
+                Simulate 5 Keystrokes
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function() {
+      const chatColumn = document.getElementById('chat-column');
+      const chatScroller = document.getElementById('chat-scroller');
+      const promptInput = document.getElementById('prompt-input');
+      const lexicalParagraph = document.getElementById('lexical-paragraph');
+      const toggleBtn = document.getElementById('toggle-animations-btn');
+      const toggleBtnLabel = document.getElementById('toggle-btn-label');
+      const headerStatePill = document.getElementById('header-state-pill');
+      const metricAnimLayers = document.getElementById('metric-anim-layers');
+      const metricTotalLayers = document.getElementById('metric-total-layers');
+      const metricNormalChunks = document.getElementById('metric-normal-chunks');
+      const metricLastMs = document.getElementById('metric-last-ms');
+      const inlineLatencyBadge = document.getElementById('inline-latency-badge');
+      const sparklineBars = document.getElementById('sparkline-bars');
+      const sparklineSummary = document.getElementById('sparkline-summary');
+      const typeBurstBtn = document.getElementById('type-burst-btn');
+      const scaleBtns = document.querySelectorAll('.scale-btn');
+
+      let animationsActive = true;
+      let targetAnimatedLayers = 994;
+      const frameHistory = [];
+      const MAX_SPARK_BARS = 18;
+
+      const CONVERSATION_TURNS = [
+        {
+          title: "Jetski Assistant · Trace Slice Breakdown (pid=369612, utid=294)",
+          tools: [
+            "trace_processor_shell -Q 'SELECT id, dur, thread_dur FROM slice WHERE name=\"PaintArtifactCompositor::Update\"'",
+            "read_file: paint_artifact_compositor.cc#L1157-L1364",
+            "read_file: property_tree_manager.cc#L653-L662"
+          ],
+          paragraphs: [
+            "In renderer 369612 (CrRendererMain utid=294), all 28 PaintArtifactCompositor::Update slices take 198.5 to 209.6 ms wall time and 198.4 to 209.5 ms thread CPU time. Inside PaintArtifactCompositor::Update, the first child trace event is ScrollTree::SetScrollOffset emitted at line 1200 via UpdateCompositorViewportProperties and EnsureCompositorScrollNode. In slice 94909 (total duration 209.590 ms), the first ScrollTree::SetScrollOffset slice (id=97033) starts at +207.795 ms. That timestamp fence proves 207.795 ms (99.1% of PaintArtifactCompositor::Update) executes between lines 1191 and 1193 inside Layerizer::Layerize(), while lines 1200 to 1363 take only 1.795 ms.",
+            "LayerTreeHostImpl:snapshot (slice 40692 at +3.247992s, arg_set_id=447022) dumps 662 active_tree layers (665 in slice 62410), of which 643 have CompositingReason::kActiveOpacityAnimation ('Has an active accelerated opacity animation or transition.'). Those 643 animated layers consist of 621 LayoutInline SPAN word tokens, 20 LayoutListItem LI nodes (each forcing render_surface_reason=opacity animation), and 2 LayoutBlockFlow HR dividers. PaintController::commitNewDisplayItems repaints only 4 out of 4,295 display items per keystroke (1.7 ms), but typing shifts the caret/text PaintChunk::bounds, causing NeedsFullUpdateAfterPaintingChunk (line 562) to trigger UpdateType::kFull."
+          ],
+          bullets: [
+            "In css_animations.cc:2305, UpdateAnimationFlagsForAnimation checks (!effect.IsCurrent() && !effect.IsInEffect() && !has_triggers). When streamed markdown spans use animation-fill-mode: forwards, effect.IsInEffect() remains true forever after the 180ms fade completes, so ComputedStyle::HasCurrentOpacityAnimation() is never cleared.",
+            "Because each animated LayoutInline SPAN has a self-painting PaintLayer and direct compositing reason kActiveOpacityAnimation, NeedsPaintOffsetTranslation (paint_property_tree_builder.cc:694) creates a dedicated TransformPaintPropertyNode for every single SPAN (655 distinct transform_tree_index values across 662 layers)."
+          ],
+          codeLines: [
+            "// third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.cc:1191",
+            "std::tie(pending_layers_, merged_sticky_transforms) = Layerizer(*this, artifact, old_size).Layerize(); // 207.8ms (99.1%)",
+            "PendingLayer::DecompositeTransforms(pending_layers_); // O(T + C + E + L) memoized property tree walk (~0.2ms)",
+            "UpdateCompositorViewportProperties(viewport_properties, property_tree_manager, host); // <-- +207.795ms ScrollTree::SetScrollOffset fence",
+            "for (wtf_size_t i = 0; i < pending_layers_.size(); ++i) {",
+            "  pending_layers_[i].UpdateCompositedLayer(paint_chunk_subset, layer_selection, tracks_raster_invalidations_, ...);",
+            "}"
+          ]
+        },
+        {
+          title: "Jetski Assistant · Quadratic Overlap Walk in Layerizer::LayerizeGroup",
+          tools: [
+            "read_file: paint_artifact_compositor.cc#L842-L970",
+            "read_file: geometry_mapper.cc#L522-L631",
+            "read_file: css_animations.cc#L2250-L2310"
+          ],
+          paragraphs: [
+            "Every non-animated PaintChunk in EffectPaintPropertyNode::Root() walks backwards across pending_layers_[first_layer_in_current_group .. size-1] in Layerizer::LayerizeGroup (lines 940-968) to merge into layers[3] ('Scrolling background of LayoutView #document'). Against each preceding SPAN PendingLayer, candidate_layer.Merge(new_layer) returns false (different EffectPaintPropertyNode), and new_layer.MightOverlap(candidate_layer) returns false because the chunk is vertically below earlier messages on the page.",
+            "In GeometryMapper::MightOverlapForCompositing (geometry_mapper.cc:527), because &state1.Transform() != &state2.Transform() for every animated SPAN's PaintOffsetTranslation node, every check misses the rect1.Intersects(rect2) fast path at line 529 and executes LowestCommonAncestor, adjust_for_clips, and LocalToAncestorVisualRectInternal hundreds of thousands of times per keystroke."
+          ],
+          bullets: [
+            "Removing the lingering CSS animation property on animationend (or avoiding animation-fill-mode: forwards on per-token spans) drops kActiveOpacityAnimation, collapsing all ~986 token layers back into the single root scrolling layer.",
+            "Once collapsed, pending_layers_ has only 1 candidate layer in the group, so Layerizer::LayerizeGroup merges every normal chunk on the first iteration in ~1.5 ms instead of scanning ~986 layers per chunk."
+          ],
+          codeLines: [
+            "// third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.cc:940",
+            "while (candidate_index > first_layer_in_current_group) {",
+            "  --candidate_index; PendingLayer& candidate_layer = pending_layers_[candidate_index];",
+            "  if (candidate_layer.Merge(new_layer, lcd_text_preference_, device_pixel_ratio_, is_composited_scroll).merged) {",
+            "    pending_layers_.pop_back(); break;",
+            "  }",
+            "  if (new_layer.MightOverlap(candidate_layer)) { new_layer.SetCompositingTypeToOverlap(); break; } // <-- Slow GeometryMapper LCA",
+            "}"
+          ]
+        }
+      ];
+
+      function initSparkline() {
+        sparklineBars.innerHTML = '';
+        for (let i = 0; i < MAX_SPARK_BARS; i++) {
+          const bar = document.createElement('div');
+          bar.className = 'spark-bar';
+          bar.style.height = '4px';
+          sparklineBars.appendChild(bar);
+        }
+      }
+
+      function recordFrameDuration(ms) {
+        frameHistory.push(ms);
+        if (frameHistory.length > MAX_SPARK_BARS) {
+          frameHistory.shift();
+        }
+        const bars = sparklineBars.children;
+        for (let i = 0; i < MAX_SPARK_BARS; i++) {
+          const bar = bars[i];
+          const val = frameHistory[i];
+          if (val === undefined) {
+            bar.style.height = '3px';
+            bar.className = 'spark-bar';
+            continue;
+          }
+          const pct = Math.min(100, Math.max(8, (val / 280) * 100));
+          bar.style.height = pct + '%';
+          bar.className = 'spark-bar ' + (val >= 70 ? 'slow' : val >= 20 ? 'warn' : 'fast');
+        }
+
+        const rounded = ms.toFixed(1);
+        metricLastMs.textContent = rounded + ' ms';
+        sparklineSummary.textContent = 'last: ' + rounded + ' ms';
+
+        if (ms >= 50) {
+          inlineLatencyBadge.className = 'latency-readout slow';
+          inlineLatencyBadge.textContent = 'Last Keystroke Frame: ' + rounded + ' ms (BOTTLENECK ACTIVE)';
+        } else {
+          inlineLatencyBadge.className = 'latency-readout fast';
+          inlineLatencyBadge.textContent = 'Last Keystroke Frame: ' + rounded + ' ms (FAST)';
+        }
+      }
+
+      function appendMixedWords(container, text, state, targetAnimCount) {
+        const words = text.split(' ');
+        for (let w = 0; w < words.length; w++) {
+          // 2 animated .stream-token spans followed by 1 .normal-chunk span
+          if (state.anim < targetAnimCount && (w % 3 !== 2)) {
+            const animSpan = document.createElement('span');
+            animSpan.className = 'stream-token';
+            animSpan.textContent = words[w];
+            container.appendChild(animSpan);
+            container.appendChild(document.createTextNode(' '));
+            state.anim++;
+          } else {
+            const normalSpan = document.createElement('span');
+            normalSpan.className = 'normal-chunk';
+            normalSpan.textContent = words[w];
+            container.appendChild(normalSpan);
+            container.appendChild(document.createTextNode(' '));
+            state.normal++;
+          }
+        }
+      }
+
+      function buildConversationDOM(targetAnimCount) {
+        chatColumn.innerHTML = '';
+        const state = { anim: 0, normal: 0 };
+        let turnNumber = 1;
+
+        while (state.anim < targetAnimCount) {
+          const template = CONVERSATION_TURNS[(turnNumber - 1) % CONVERSATION_TURNS.length];
+          const section = document.createElement('section');
+          section.className = 'turn-section';
+
+          const sticky = document.createElement('div');
+          sticky.className = 'sticky-turn-header';
+          sticky.innerHTML =
+            '<div class="turn-role">' +
+              '<span class="role-badge">TURN #' + turnNumber + '</span>' +
+              '<span>' + template.title + '</span>' +
+            '</div>' +
+            '<div class="turn-meta">slice=' + (94900 + turnNumber) + ' &middot; dur=209.6ms</div>';
+          section.appendChild(sticky);
+
+          const body = document.createElement('div');
+          body.className = 'turn-body';
+
+          const toolBar = document.createElement('div');
+          toolBar.className = 'tool-call-bar';
+          for (let t = 0; t < template.tools.length; t++) {
+            const chip = document.createElement('span');
+            chip.className = 'tool-chip';
+            chip.textContent = template.tools[t];
+            toolBar.appendChild(chip);
+            state.normal++;
+          }
+          body.appendChild(toolBar);
+
+          for (let pIdx = 0; pIdx < template.paragraphs.length; pIdx++) {
+            const p = document.createElement('p');
+            p.className = 'turn-paragraph';
+            appendMixedWords(p, template.paragraphs[pIdx], state, targetAnimCount);
+            body.appendChild(p);
+          }
+
+          const ul = document.createElement('ul');
+          ul.className = 'turn-list';
+          for (let bIdx = 0; bIdx < template.bullets.length; bIdx++) {
+            const li = document.createElement('li');
+            if (state.anim < targetAnimCount && bIdx === 0) {
+              li.className = 'stream-li';
+              state.anim++;
+            }
+            appendMixedWords(li, template.bullets[bIdx], state, targetAnimCount);
+            ul.appendChild(li);
+          }
+          body.appendChild(ul);
+
+          // Formatted C++ code block where each 2-char token is a separate PaintChunk
+          // in EffectPaintPropertyNode::Root() that must walk backwards across
+          // all preceding .stream-token PendingLayers in Layerizer::LayerizeGroup.
+          const pre = document.createElement('div');
+          pre.className = 'code-card';
+          for (let lIdx = 0; lIdx < template.codeLines.length; lIdx++) {
+            const line = document.createElement('div');
+            line.className = 'code-line';
+            const lineStr = template.codeLines[lIdx];
+            for (let c = 0; c < lineStr.length; c += 2) {
+              const tok = document.createElement('span');
+              tok.className = 'code-token';
+              tok.textContent = lineStr.slice(c, c + 2);
+              line.appendChild(tok);
+              state.normal++;
+            }
+            pre.appendChild(line);
+          }
+          body.appendChild(pre);
+
+          section.appendChild(body);
+          chatColumn.appendChild(section);
+          turnNumber++;
+        }
+
+        updateTelemetryCounts(state.anim, state.normal);
+        chatScroller.scrollTop = chatScroller.scrollHeight;
+      }
+
+      function updateTelemetryCounts(animDomCount, normalChunkCount) {
+        const currentAnimNodes = document.querySelectorAll('.stream-token, .stream-li').length;
+        const nChunks = normalChunkCount || document.querySelectorAll('.normal-chunk, .code-token, .tool-chip').length;
+
+        if (animationsActive) {
+          metricAnimLayers.textContent = String(currentAnimNodes);
+          metricTotalLayers.textContent = String(currentAnimNodes + 6);
+          headerStatePill.textContent = 'kActiveOpacityAnimation: ON (' + (currentAnimNodes + 6) + ' layers)';
+          headerStatePill.style.color = 'var(--danger)';
+          headerStatePill.style.borderColor = 'var(--danger-border)';
+        } else {
+          metricAnimLayers.textContent = '0';
+          metricTotalLayers.textContent = '6';
+          headerStatePill.textContent = 'kActiveOpacityAnimation: STRIPPED (6 layers)';
+          headerStatePill.style.color = 'var(--success)';
+          headerStatePill.style.borderColor = 'var(--success-border)';
+        }
+        metricNormalChunks.textContent = String(nChunks);
+      }
+
+      function setAnimationsState(active) {
+        animationsActive = active;
+        if (animationsActive) {
+          document.body.classList.remove('animations-stripped');
+          document.body.classList.add('animations-active');
+          toggleBtn.className = 'action-btn strip-mode';
+          toggleBtnLabel.textContent = 'Remove Animation Properties (Fix Layer Merges)';
+        } else {
+          document.body.classList.remove('animations-active');
+          document.body.classList.add('animations-stripped');
+          toggleBtn.className = 'action-btn restore-mode';
+          toggleBtnLabel.textContent = 'Restore Animation Properties (Re-trigger ~1,000 Layers)';
+        }
+        updateTelemetryCounts();
+
+        const t0 = performance.now();
+        requestAnimationFrame(function() {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = function() {
+            const dt = performance.now() - t0;
+            recordFrameDuration(dt);
+          };
+          channel.port2.postMessage(null);
+        });
+      }
+
+      toggleBtn.addEventListener('click', function() {
+        setAnimationsState(!animationsActive);
+        promptInput.focus();
+      });
+
+      function onInputTriggered() {
+        const t0 = performance.now();
+        requestAnimationFrame(function() {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = function() {
+            const elapsed = performance.now() - t0;
+            recordFrameDuration(elapsed);
+          };
+          channel.port2.postMessage(null);
+        });
+      }
+
+      promptInput.addEventListener('input', onInputTriggered);
+
+      window.simulateTypingBurst = function(count, callback) {
+        let remaining = count || 5;
+        const results = [];
+        function step() {
+          if (remaining <= 0) {
+            if (callback) callback(results);
+            return;
+          }
+          remaining--;
+          const p = promptInput.querySelector('p') || lexicalParagraph;
+          p.textContent += 'x';
+
+          const t0 = performance.now();
+          requestAnimationFrame(function() {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = function() {
+              const dt = performance.now() - t0;
+              results.push(dt);
+              recordFrameDuration(dt);
+              setTimeout(step, 20);
+            };
+            channel.port2.postMessage(null);
+          });
+        }
+        step();
+      };
+
+      typeBurstBtn.addEventListener('click', function() {
+        window.simulateTypingBurst(5);
+        promptInput.focus();
+      });
+
+      scaleBtns.forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          scaleBtns.forEach(function(b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          targetAnimatedLayers = parseInt(btn.getAttribute('data-target-layers'), 10) - 6;
+          buildConversationDOM(targetAnimatedLayers);
+          promptInput.focus();
+        });
+      });
+
+      initSparkline();
+      buildConversationDOM(targetAnimatedLayers);
+    })();
+  </script>
+</body>
+</html>
